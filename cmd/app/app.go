@@ -130,6 +130,7 @@ func NewCommand(ctx context.Context) *cobra.Command {
 				metricsServer,
 				opts.KubeInterval,
 				opts.KubeChannel,
+				opts.KubeMaxSkew,
 			)
 
 			// Only add to manager if controller was created (channel was specified)

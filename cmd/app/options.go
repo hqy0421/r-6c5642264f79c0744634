@@ -78,6 +78,11 @@ type Options struct {
 	KubeChannel  string
 	KubeInterval time.Duration
 
+	// KubeMaxSkew is the explicit support policy for cluster upgrades: the
+	// recommended next upgrade may never jump more than this many minor
+	// versions ahead of the running cluster.
+	KubeMaxSkew int
+
 	// kubeConfigFlags holds the flags for the kubernetes client
 	kubeConfigFlags *genericclioptions.ConfigFlags
 
@@ -154,6 +159,12 @@ func (o *Options) addAppFlags(fs *pflag.FlagSet) {
 	fs.StringVarP(&o.KubeChannel,
 		"kube-channel", "", "stable",
 		"The Kubernetes channel to check against for cluster updates.")
+
+	fs.IntVarP(&o.KubeMaxSkew,
+		"kube-max-skew", "", 1,
+		"Maximum number of minor Kubernetes versions the recommended next upgrade "+
+			"may jump ahead of the running cluster. Intermediate releases must be "+
+			"confirmed on the configured channel before a multi-minor path is advised.")
 
 	fs.DurationVarP(&o.GracefulShutdownTimeout,
 		"graceful-shutdown-timeout", "", 10*time.Second,

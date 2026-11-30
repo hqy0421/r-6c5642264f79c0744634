@@ -90,11 +90,9 @@ func New(log *logrus.Entry, reg ctrmetrics.RegistererGatherer, cache k8sclient.R
 		prometheus.GaugeOpts{
 			Namespace: "version_checker",
 			Name:      "is_latest_kube_version",
-			Help:      "Where the current cluster is using the latest release channel version",
+			Help:      "Whether the current cluster is running the latest release channel version, with the policy-constrained next upgrade version and verified upgrade path",
 		},
-		[]string{
-			"current_version", "latest_version", "channel",
-		},
+		KubeVersionLabelNames,
 	)
 	containerImageTimestamp := promauto.With(reg).NewGaugeVec(
 		prometheus.GaugeOpts{

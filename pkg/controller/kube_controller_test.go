@@ -2,16 +2,13 @@ package controller
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
-	dto "github.com/prometheus/client_model/go"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -27,84 +24,175 @@ import (
 	"github.com/jetstack/version-checker/pkg/version/semver"
 )
 
-func TestNewKubeReconciler(t *testing.T) {
+func newTestLoggerEntry() *logrus.Entry {
 	logger := logrus.NewEntry(logrus.New())
 	logger.Logger.SetOutput(io.Discard)
+	return logger
+}
+
+// newChannelServer serves the given channel -> version map. Channels absent
+// from the map return 404, matching upstream behaviour for a release that does
+// not exist. statusOverrides can force any channel file to a different status.
+func newChannelServer(t *testing.T, versions map[string]string, statusOverrides map[string]int) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		channel := r.URL.Path
+		if len(channel) > 0 && channel[0] == '/' {
+			channel = channel[1:]
+		}
+		if status, ok := statusOverrides[channel]; ok {
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(http.StatusText(status)))
+			return
+		}
+		v, ok := versions[channel]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte("Not Found"))
+			return
+		}
+		w.Header().Set("content-type", "text/plain")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(v))
+	}))
+}
+
+type testHarness struct {
+	scheduler *ClusterVersionScheduler
+	client    *fakeclientset.Clientset
+	registry  *prometheus.Registry
+}
+
+func newTestHarness(t *testing.T, currentVersion, channel string, maxSkew int, serverURL string) testHarness {
+	t.Helper()
+
+	fakeClient := fakeclientset.NewSimpleClientset()
+	fakeDiscovery := fakeClient.Discovery().(*fakediscovery.FakeDiscovery)
+	fakeDiscovery.FakedServerVersion = &version.Info{GitVersion: currentVersion}
+
+	registry := prometheus.NewRegistry()
+	kubeClient := fake.NewFakeClient()
+	metricsInstance := metrics.New(newTestLoggerEntry(), registry, kubeClient)
+
+	s := &ClusterVersionScheduler{
+		client:   fakeClient,
+		http:     http.DefaultClient,
+		log:      newTestLoggerEntry(),
+		metrics:  metricsInstance,
+		interval: 5 * time.Minute,
+		channel:  channel,
+		maxSkew:  maxSkew,
+		baseURL:  serverURL,
+	}
+
+	return testHarness{scheduler: s, client: fakeClient, registry: registry}
+}
+
+// gatherKubeMetricLabels reads back the single kube version series and its
+// gauge value (stored under the "__value__" key as "0" or "1").
+func gatherKubeMetricLabels(t *testing.T, registry *prometheus.Registry) map[string]string {
+	t.Helper()
+
+	metricFamilies, err := registry.Gather()
+	require.NoError(t, err)
+
+	for _, mf := range metricFamilies {
+		if mf.GetName() != "version_checker_is_latest_kube_version" {
+			continue
+		}
+		require.Len(t, mf.GetMetric(), 1, "expected exactly one kube version series")
+		labels := make(map[string]string)
+		for _, label := range mf.GetMetric()[0].GetLabel() {
+			labels[label.GetName()] = label.GetValue()
+		}
+		if mf.GetMetric()[0].GetGauge().GetValue() == 1 {
+			labels["__value__"] = "1"
+		} else {
+			labels["__value__"] = "0"
+		}
+		return labels
+	}
+
+	t.Fatal("version_checker_is_latest_kube_version metric not found")
+	return nil
+}
+
+func assertNoKubeMetric(t *testing.T, registry *prometheus.Registry) {
+	t.Helper()
+
+	metricFamilies, err := registry.Gather()
+	require.NoError(t, err)
+	for _, mf := range metricFamilies {
+		if mf.GetName() == "version_checker_is_latest_kube_version" {
+			assert.Empty(t, mf.GetMetric(), "no kube version series should be registered on failure")
+		}
+	}
+}
+
+func TestNewKubeReconciler(t *testing.T) {
+	logger := newTestLoggerEntry()
 
 	kubeClient := fake.NewFakeClient()
 	metricsInstance := metrics.New(logger, prometheus.NewRegistry(), kubeClient)
 
-	// Create a minimal valid REST config for testing
-	config := &rest.Config{
-		Host: "https://localhost:8080",
-	}
+	config := &rest.Config{Host: "https://localhost:8080"}
 
 	t.Run("with valid channel", func(t *testing.T) {
 		reconciler := NewKubeReconciler(
-			logger,
-			config,
-			metricsInstance,
-			5*time.Minute,
-			"stable",
+			logger, config, metricsInstance, 5*time.Minute, "stable", 2,
 		)
 
 		assert.NotNil(t, reconciler)
 		assert.Equal(t, 5*time.Minute, reconciler.interval)
 		assert.Equal(t, "stable", reconciler.channel)
+		assert.Equal(t, 2, reconciler.maxSkew)
 		assert.Equal(t, metricsInstance, reconciler.metrics)
 		assert.NotNil(t, reconciler.client)
-		// Note: We don't check the log field directly as it may have been modified with WithField
 	})
 
 	t.Run("with empty channel", func(t *testing.T) {
 		reconciler := NewKubeReconciler(
-			logger,
-			config,
-			metricsInstance,
-			5*time.Minute,
-			"", // Empty channel
+			logger, config, metricsInstance, 5*time.Minute, "", 1,
 		)
-
 		assert.Nil(t, reconciler, "Should return nil when channel is empty")
 	})
 
 	t.Run("with different valid channels", func(t *testing.T) {
-		// Only test official Kubernetes channels
 		channels := []string{"stable", "latest", "latest-1.28", "latest-1.27", "latest-1.26"}
 
 		for _, channel := range channels {
 			t.Run(channel, func(t *testing.T) {
 				reconciler := NewKubeReconciler(
-					logger,
-					config,
-					metricsInstance,
-					5*time.Minute,
-					channel,
+					logger, config, metricsInstance, 5*time.Minute, channel, 1,
 				)
 
 				assert.NotNil(t, reconciler)
 				assert.Equal(t, channel, reconciler.channel)
+				assert.Equal(t, 1, reconciler.maxSkew)
 			})
 		}
 	})
 
+	t.Run("with non positive max skew defaults to one", func(t *testing.T) {
+		reconciler := NewKubeReconciler(
+			logger, config, metricsInstance, 5*time.Minute, "stable", 0,
+		)
+
+		assert.NotNil(t, reconciler)
+		assert.Equal(t, 1, reconciler.maxSkew)
+	})
+
 	t.Run("with invalid channels", func(t *testing.T) {
-		// These should be rejected if we add validation
+		// The constructor accepts any non-empty channel; invalid channels fail
+		// at fetch time via isValidKubernetesChannel.
 		invalidChannels := []string{"rapid", "regular", "extended", "invalid-channel"}
 
 		for _, channel := range invalidChannels {
 			t.Run(channel, func(t *testing.T) {
-				// For now, they still create reconcilers but would fail at runtime
-				// In the future, we might want to validate channels in the constructor
 				reconciler := NewKubeReconciler(
-					logger,
-					config,
-					metricsInstance,
-					5*time.Minute,
-					channel,
+					logger, config, metricsInstance, 5*time.Minute, channel, 1,
 				)
 
-				// Currently accepts any non-empty channel
 				assert.NotNil(t, reconciler)
 				assert.Equal(t, channel, reconciler.channel)
 			})
@@ -112,620 +200,436 @@ func TestNewKubeReconciler(t *testing.T) {
 	})
 }
 
-func TestGetLatestVersion(t *testing.T) {
+func TestFetchVersion(t *testing.T) {
+	versions := map[string]string{
+		"stable.txt":      "v1.29.2\n",
+		"latest.txt":      "v1.30.0-alpha.1\n",
+		"latest-1.28.txt": "v1.28.5\n",
+		"stable-1.27.txt": "v1.27.9\n",
+	}
+
 	tests := []struct {
 		name           string
 		channel        string
-		serverResponse string
-		serverStatus   int
+		statusOverride int
 		expectedResult string
 		expectedError  bool
+		expectNotFound bool
 	}{
-		{
-			name:           "stable channel",
-			channel:        "stable",
-			serverResponse: "v1.28.2\n",
-			serverStatus:   http.StatusOK,
-			expectedResult: "v1.28.2",
-			expectedError:  false,
-		},
-		{
-			name:           "latest channel",
-			channel:        "latest",
-			serverResponse: "v1.29.0-alpha.1\n",
-			serverStatus:   http.StatusOK,
-			expectedResult: "v1.29.0-alpha.1",
-			expectedError:  false,
-		},
-		{
-			name:           "channel already has .txt extension",
-			channel:        "stable.txt",
-			serverResponse: "v1.28.2\n",
-			serverStatus:   http.StatusOK,
-			expectedResult: "v1.28.2",
-			expectedError:  false,
-		},
-		{
-			name:           "server error",
-			channel:        "stable",
-			serverResponse: "Not Found",
-			serverStatus:   http.StatusNotFound,
-			expectedResult: "",
-			expectedError:  true,
-		},
-		{
-			name:           "empty response",
-			channel:        "stable",
-			serverResponse: "",
-			serverStatus:   http.StatusOK,
-			expectedResult: "",
-			expectedError:  true,
-		},
-		{
-			name:           "response with whitespace",
-			channel:        "stable",
-			serverResponse: "  v1.28.2  \n\n",
-			serverStatus:   http.StatusOK,
-			expectedResult: "v1.28.2",
-			expectedError:  false,
-		},
-		{
-			name:           "latest-1.28 channel",
-			channel:        "latest-1.28",
-			serverResponse: "v1.28.5\n",
-			serverStatus:   http.StatusOK,
-			expectedResult: "v1.28.5",
-			expectedError:  false,
-		},
-		{
-			name:           "latest-1.27 channel",
-			channel:        "latest-1.27",
-			serverResponse: "v1.27.8\n",
-			serverStatus:   http.StatusOK,
-			expectedResult: "v1.27.8",
-			expectedError:  false,
-		},
-		{
-			name:           "invalid channel should error",
-			channel:        "rapid",
-			serverResponse: "Not Found",
-			serverStatus:   http.StatusNotFound,
-			expectedResult: "",
-			expectedError:  true,
-		},
+		{name: "stable channel", channel: "stable", expectedResult: "v1.29.2"},
+		{name: "channel already has txt extension", channel: "stable.txt", expectedResult: "v1.29.2"},
+		{name: "pre-release version preserved", channel: "latest", expectedResult: "v1.30.0-alpha.1"},
+		{name: "pinned minor channel", channel: "latest-1.28", expectedResult: "v1.28.5"},
+		{name: "missing channel file is not found error", channel: "stable-1.25", expectedError: true, expectNotFound: true},
+		{name: "server error", channel: "stable", statusOverride: http.StatusInternalServerError, expectedError: true},
+		{name: "invalid channel rejected", channel: "rapid", expectedError: true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Create test server that matches the expected behavior
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				expectedPath := "/" + tt.channel
-				if !strings.HasSuffix(expectedPath, ".txt") {
-					expectedPath += ".txt"
-				}
-				assert.Equal(t, expectedPath, r.URL.Path)
-
-				w.WriteHeader(tt.serverStatus)
-				w.Write([]byte(tt.serverResponse))
-			}))
-			defer server.Close()
-
-			// Create a test version of getLatestVersion that uses our test server
-			testGetLatestVersion := func(channel string) (string, error) {
-				if !strings.HasSuffix(channel, ".txt") {
+			overrides := map[string]int{}
+			if tt.statusOverride != 0 {
+				channel := tt.channel
+				if channel != "rapid" && channel != "" && channel[len(channel)-4:] != ".txt" {
 					channel += ".txt"
 				}
-
-				resp, err := http.Get(server.URL + "/" + channel)
-				if err != nil {
-					return "", err
-				}
-
-				defer func() {
-					require.NoError(t, resp.Body.Close())
-				}()
-
-				if resp.StatusCode != http.StatusOK {
-					return "", assert.AnError
-				}
-
-				body, err := io.ReadAll(resp.Body)
-				if err != nil {
-					return "", err
-				}
-
-				version := strings.TrimSpace(string(body))
-				if version == "" {
-					return "", assert.AnError
-				}
-
-				return version, nil
+				overrides[channel] = tt.statusOverride
 			}
+			server := newChannelServer(t, versions, overrides)
+			defer server.Close()
 
-			result, err := testGetLatestVersion(tt.channel)
+			h := newTestHarness(t, "v1.28.0", "stable", 1, server.URL)
 
+			result, err := h.scheduler.fetchVersion(tt.channel)
 			if tt.expectedError {
-				assert.Error(t, err)
-			} else {
-				assert.NoError(t, err)
-				assert.Equal(t, tt.expectedResult, result)
+				require.Error(t, err)
+				if tt.expectNotFound {
+					assert.ErrorIs(t, err, errChannelReleaseNotFound)
+				}
+				return
 			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.expectedResult, result)
 		})
 	}
 }
 
-// TestClusterVersionScheduler_reconcile_Integration tests the reconcile method
-// by mocking the Kubernetes discovery and HTTP calls
-func TestClusterVersionScheduler_reconcile_Integration(t *testing.T) {
+func TestClusterVersionScheduler_Reconcile(t *testing.T) {
 	tests := []struct {
-		name               string
-		currentVersion     string
-		latestVersion      string
-		channel            string
-		expectedUpToDate   bool
-		kubernetesAPIError bool
-		channelServerError bool
-		expectedError      bool
+		name string
+
+		currentVersion string
+		channel        string
+		maxSkew        int
+
+		versions        map[string]string
+		statusOverrides map[string]int
+		discoveryError  bool
+
+		expectedError bool
+
+		expectedUpToDate bool
+		expectedNext     string
+		expectedState    UpgradePathStatus
+		expectRawCurrent string
+		expectRawLatest  string
 	}{
 		{
 			name:             "cluster is up to date",
-			currentVersion:   "v1.28.2",
-			latestVersion:    "v1.28.2",
+			currentVersion:   "v1.29.2",
 			channel:          "stable",
+			maxSkew:          1,
+			versions:         map[string]string{"stable.txt": "v1.29.2"},
 			expectedUpToDate: true,
-			expectedError:    false,
+			expectedState:    UpgradePathNotNeeded,
+			expectRawCurrent: "v1.29.2",
+			expectRawLatest:  "v1.29.2",
 		},
 		{
-			name:             "cluster needs update",
-			currentVersion:   "v1.27.1",
-			latestVersion:    "v1.28.2",
-			channel:          "stable",
+			name:           "single minor upgrade is the next executable version",
+			currentVersion: "v1.28.3",
+			channel:        "stable",
+			maxSkew:        1,
+			versions: map[string]string{
+				"stable.txt":      "v1.29.2",
+				"stable-1.29.txt": "v1.29.2",
+			},
 			expectedUpToDate: false,
-			expectedError:    false,
+			expectedNext:     "v1.29.2",
+			expectedState:    UpgradePathVerified,
+			expectRawCurrent: "v1.28.3",
+			expectRawLatest:  "v1.29.2",
 		},
 		{
-			name:             "cluster is ahead of stable",
-			currentVersion:   "v1.29.0",
-			latestVersion:    "v1.28.2",
-			channel:          "stable",
-			expectedUpToDate: true,
-			expectedError:    false,
-		},
-		{
-			name:             "current version with metadata",
-			currentVersion:   "v1.28.2-gke.1",
-			latestVersion:    "v1.28.2",
-			channel:          "stable",
-			expectedUpToDate: true,
-			expectedError:    false,
-		},
-		{
-			name:               "kubernetes api error",
-			currentVersion:     "v1.28.2",
-			latestVersion:      "v1.28.2",
-			channel:            "stable",
-			kubernetesAPIError: true,
-			expectedError:      true,
-		},
-		{
-			name:               "channel server error",
-			currentVersion:     "v1.28.2",
-			latestVersion:      "v1.28.2",
-			channel:            "stable",
-			channelServerError: true,
-			expectedError:      true,
-		},
-		// Platform-specific version format tests (metadata handling)
-		// EKS and GKE platform versions
-		{
-			name:             "EKS version format - up to date",
-			currentVersion:   "v1.28.2-eks-a5565ad",
-			latestVersion:    "v1.28.2",
-			channel:          "stable",
-			expectedUpToDate: true,
-			expectedError:    false,
-		},
-		{
-			name:             "EKS version format - needs update",
-			currentVersion:   "v1.27.9-eks-2f008fe",
-			latestVersion:    "v1.28.2",
-			channel:          "stable",
+			name:           "multi minor gap is constrained by max skew",
+			currentVersion: "v1.26.1",
+			channel:        "stable",
+			maxSkew:        1,
+			versions: map[string]string{
+				"stable.txt":      "v1.29.2",
+				"stable-1.27.txt": "v1.27.10",
+				"stable-1.28.txt": "v1.28.6",
+				"stable-1.29.txt": "v1.29.2",
+			},
+			// Next step must be the intermediate 1.27, not the 1.29 channel latest.
 			expectedUpToDate: false,
-			expectedError:    false,
+			expectedNext:     "v1.27.10",
+			expectedState:    UpgradePathVerified,
+			expectRawCurrent: "v1.26.1",
+			expectRawLatest:  "v1.29.2",
 		},
 		{
-			name:             "EKS version format - ahead of stable",
-			currentVersion:   "v1.29.0-eks-5e0fdde",
-			latestVersion:    "v1.28.2",
-			channel:          "stable",
-			expectedUpToDate: true,
-			expectedError:    false,
-		},
-		{
-			name:             "EKS version with longer metadata",
-			currentVersion:   "v1.28.2-eks-a5565ad-20231102",
-			latestVersion:    "v1.28.2",
-			channel:          "stable",
-			expectedUpToDate: true,
-			expectedError:    false,
-		},
-		{
-			name:             "EKS Fargate version format",
-			currentVersion:   "v1.28.2-eks-fargate-a5565ad",
-			latestVersion:    "v1.28.2",
-			channel:          "stable",
-			expectedUpToDate: true,
-			expectedError:    false,
-		},
-		{
-			name:             "GKE version format - up to date",
-			currentVersion:   "v1.28.2-gke.1034000",
-			latestVersion:    "v1.28.2",
-			channel:          "stable", // Always compare against upstream Kubernetes
-			expectedUpToDate: true,
-			expectedError:    false,
-		},
-		{
-			name:             "GKE version format - needs update",
-			currentVersion:   "v1.27.9-gke.1034000",
-			latestVersion:    "v1.28.2",
-			channel:          "stable",
+			name:           "max skew two spans two minors at once",
+			currentVersion: "v1.26.1",
+			channel:        "stable",
+			maxSkew:        2,
+			versions: map[string]string{
+				"stable.txt":      "v1.29.2",
+				"stable-1.27.txt": "v1.27.10",
+				"stable-1.28.txt": "v1.28.6",
+				"stable-1.29.txt": "v1.29.2",
+			},
 			expectedUpToDate: false,
-			expectedError:    false,
+			expectedNext:     "v1.28.6",
+			expectedState:    UpgradePathVerified,
+			expectRawCurrent: "v1.26.1",
+			expectRawLatest:  "v1.29.2",
 		},
 		{
-			name:             "GKE version format - ahead of stable",
-			currentVersion:   "v1.29.0-gke.1034000",
-			latestVersion:    "v1.28.2",
-			channel:          "stable",
-			expectedUpToDate: true,
-			expectedError:    false,
-		},
-		{
-			name:             "GKE version format with newer patch",
-			currentVersion:   "v1.29.0-gke.1234567",
-			latestVersion:    "v1.28.2",
-			channel:          "stable", // Comparing against upstream stable
-			expectedUpToDate: true,
-			expectedError:    false,
-		},
-		{
-			name:             "GKE version format - stable",
-			currentVersion:   "v1.28.2-gke.1034000",
-			latestVersion:    "v1.28.2",
-			channel:          "stable",
-			expectedUpToDate: true,
-			expectedError:    false,
-		},
-		{
-			name:             "GKE version format - extended support",
-			currentVersion:   "v1.26.15-gke.4901000",
-			latestVersion:    "v1.28.2",
-			channel:          "stable",
+			name:           "missing intermediate release is unverifiable",
+			currentVersion: "v1.26.1",
+			channel:        "stable",
+			maxSkew:        2,
+			versions: map[string]string{
+				"stable.txt":      "v1.29.2",
+				"stable-1.28.txt": "v1.28.6",
+				"stable-1.29.txt": "v1.29.2",
+				// stable-1.27 intentionally missing: the intermediate release
+				// cannot be confirmed.
+			},
 			expectedUpToDate: false,
-			expectedError:    false,
+			expectedNext:     "",
+			expectedState:    UpgradePathUnverifiable,
+			expectRawCurrent: "v1.26.1",
+			expectRawLatest:  "v1.29.2",
+		},
+		{
+			name:           "target minor channel missing is unverifiable",
+			currentVersion: "v1.28.3",
+			channel:        "stable",
+			maxSkew:        1,
+			versions: map[string]string{
+				"stable.txt": "v1.29.2",
+				// stable-1.29 intentionally missing.
+			},
+			expectedUpToDate: false,
+			expectedNext:     "",
+			expectedState:    UpgradePathUnverifiable,
+			expectRawCurrent: "v1.28.3",
+			expectRawLatest:  "v1.29.2",
+		},
+		{
+			name:           "transient intermediate failure returns error",
+			currentVersion: "v1.26.1",
+			channel:        "stable",
+			maxSkew:        2,
+			versions: map[string]string{
+				"stable.txt":      "v1.29.2",
+				"stable-1.27.txt": "v1.27.10",
+				"stable-1.28.txt": "v1.28.6",
+				"stable-1.29.txt": "v1.29.2",
+			},
+			statusOverrides: map[string]int{
+				"stable-1.27.txt": http.StatusBadGateway,
+			},
+			expectedError:    true,
+			expectedUpToDate: false,
+		},
+		{
+			name:             "kubernetes api error",
+			currentVersion:   "v1.29.2",
+			channel:          "stable",
+			maxSkew:          1,
+			versions:         map[string]string{"stable.txt": "v1.29.2"},
+			discoveryError:   true,
+			expectedError:    true,
+			expectedUpToDate: false,
+		},
+		{
+			name:           "managed platform metadata is preserved in labels",
+			currentVersion: "v1.26.15-gke.4901000",
+			channel:        "stable",
+			maxSkew:        1,
+			versions: map[string]string{
+				"stable.txt":      "v1.29.2",
+				"stable-1.27.txt": "v1.27.10",
+			},
+			expectedUpToDate: false,
+			expectedNext:     "v1.27.10",
+			expectedState:    UpgradePathVerified,
+			expectRawCurrent: "v1.26.15-gke.4901000",
+			expectRawLatest:  "v1.29.2",
+		},
+		{
+			name:           "pre-release target keeps original identifier",
+			currentVersion: "v1.28.3",
+			channel:        "latest",
+			maxSkew:        1,
+			versions: map[string]string{
+				"latest.txt":      "v1.29.0-alpha.1",
+				"latest-1.29.txt": "v1.29.0-alpha.1",
+			},
+			expectedUpToDate: false,
+			expectedNext:     "v1.29.0-alpha.1",
+			expectedState:    UpgradePathVerified,
+			expectRawCurrent: "v1.28.3",
+			expectRawLatest:  "v1.29.0-alpha.1",
+		},
+		{
+			name:           "pinned channel caps next step at pinned minor",
+			currentVersion: "v1.26.5",
+			channel:        "stable-1.28",
+			maxSkew:        2,
+			versions: map[string]string{
+				"stable-1.28.txt": "v1.28.6",
+				"stable-1.27.txt": "v1.27.10",
+			},
+			expectedUpToDate: false,
+			expectedNext:     "v1.28.6",
+			expectedState:    UpgradePathVerified,
+			expectRawCurrent: "v1.26.5",
+			expectRawLatest:  "v1.28.6",
+		},
+		{
+			name:           "pinned channel same minor patch upgrade",
+			currentVersion: "v1.28.1",
+			channel:        "latest-1.28",
+			maxSkew:        1,
+			versions: map[string]string{
+				"latest-1.28.txt": "v1.28.5",
+			},
+			expectedUpToDate: false,
+			expectedNext:     "v1.28.5",
+			expectedState:    UpgradePathVerified,
+			expectRawCurrent: "v1.28.1",
+			expectRawLatest:  "v1.28.5",
+		},
+		{
+			name:           "pinned channel missing intermediate is unverifiable",
+			currentVersion: "v1.26.5",
+			channel:        "stable-1.28",
+			maxSkew:        2,
+			versions: map[string]string{
+				"stable-1.28.txt": "v1.28.6",
+				// stable-1.27 missing.
+			},
+			expectedUpToDate: false,
+			expectedNext:     "",
+			expectedState:    UpgradePathUnverifiable,
+			expectRawCurrent: "v1.26.5",
+			expectRawLatest:  "v1.28.6",
+		},
+		{
+			name:           "patch upgrade within current minor uses pinned family",
+			currentVersion: "v1.28.1",
+			channel:        "stable",
+			maxSkew:        1,
+			versions: map[string]string{
+				"stable.txt":      "v1.28.6",
+				"stable-1.28.txt": "v1.28.6",
+			},
+			expectedUpToDate: false,
+			expectedNext:     "v1.28.6",
+			expectedState:    UpgradePathVerified,
+			expectRawCurrent: "v1.28.1",
+			expectRawLatest:  "v1.28.6",
+		},
+		{
+			// A missing configured channel is a read failure, not an
+			// unverifiable path: there is no channel data to advise from.
+			name:           "configured channel missing is a read failure",
+			currentVersion: "v1.28.3",
+			channel:        "stable",
+			maxSkew:        1,
+			versions: map[string]string{
+				// stable.txt intentionally missing.
+				"stable-1.29.txt": "v1.29.2",
+			},
+			expectedError:    true,
+			expectedUpToDate: false,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Create fake Kubernetes client
-			fakeClient := fakeclientset.NewSimpleClientset()
-			fakeDiscovery := fakeClient.Discovery().(*fakediscovery.FakeDiscovery)
-
-			if tt.kubernetesAPIError {
-				fakeDiscovery.PrependReactor("*", "*", func(action clienttesting.Action) (handled bool, ret runtime.Object, err error) {
-					return true, nil, assert.AnError
-				})
-			} else {
-				fakeDiscovery.FakedServerVersion = &version.Info{
-					GitVersion: tt.currentVersion,
-				}
-			}
-
-			// Create test server for Kubernetes release channel
-			var server *httptest.Server
-			if tt.channelServerError {
-				server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					w.WriteHeader(http.StatusInternalServerError)
-					w.Write([]byte("Internal Server Error"))
-				}))
-			} else {
-				server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					expectedPath := "/" + tt.channel + ".txt"
-					assert.Equal(t, expectedPath, r.URL.Path)
-
-					// Simulate that invalid channels return 404
-					if !isValidKubernetesChannel(tt.channel) {
-						w.WriteHeader(http.StatusNotFound)
-						w.Write([]byte("Not Found"))
-						return
-					}
-
-					w.WriteHeader(http.StatusOK)
-					w.Write([]byte(tt.latestVersion))
-				}))
-			}
+			server := newChannelServer(t, tt.versions, tt.statusOverrides)
 			defer server.Close()
 
-			// Create logger
-			logger := logrus.NewEntry(logrus.New())
-			logger.Logger.SetOutput(io.Discard)
+			h := newTestHarness(t, tt.currentVersion, tt.channel, tt.maxSkew, server.URL)
 
-			// Create metrics registry
-			registry := prometheus.NewRegistry()
-			kubeClient := fake.NewFakeClient()
-			metricsInstance := metrics.New(logger, registry, kubeClient)
-
-			// Create reconciler with a custom getLatestStableVersion function
-			reconciler := &testableClusterVersionScheduler{
-				ClusterVersionScheduler: ClusterVersionScheduler{
-					client:   fakeClient,
-					log:      logger,
-					metrics:  metricsInstance,
-					interval: 5 * time.Minute,
-					channel:  tt.channel,
-				},
-				testServerURL: server.URL,
+			if tt.discoveryError {
+				fakeDiscovery := h.client.Discovery().(*fakediscovery.FakeDiscovery)
+				fakeDiscovery.PrependReactor("*", "*", func(action clienttesting.Action) (bool, runtime.Object, error) {
+					return true, nil, assert.AnError
+				})
 			}
 
-			// Execute reconcile
-			ctx := context.Background()
-			var _ context.Context = ctx
-			err := reconciler.reconcile()
-
+			err := h.scheduler.reconcile()
 			if tt.expectedError {
-				assert.Error(t, err)
+				require.Error(t, err)
+				assertNoKubeMetric(t, h.registry)
 				return
 			}
-
-			assert.NoError(t, err)
-
-			// Check metrics were registered correctly
-			metricFamilies, err := registry.Gather()
 			require.NoError(t, err)
 
-			// Find the kubernetes version metric
-			var kubeMetric *dto.MetricFamily
-			for _, mf := range metricFamilies {
-				if mf.GetName() == "version_checker_is_latest_kube_version" {
-					kubeMetric = mf
-					break
-				}
-			}
+			require.NotNil(t, h.scheduler.lastRecommendation)
+			rec := h.scheduler.lastRecommendation
+			assert.Equal(t, tt.expectedUpToDate, rec.UpToDate)
+			assert.Equal(t, tt.expectedState, rec.PathStatus)
+			assert.Equal(t, tt.expectedNext, rec.NextVersion)
+			assert.Equal(t, tt.expectRawCurrent, rec.CurrentVersion)
+			assert.Equal(t, tt.expectRawLatest, rec.LatestVersion)
+			assert.Equal(t, tt.channel, rec.Channel)
 
-			require.NotNil(t, kubeMetric, "Kubernetes version metric should be present")
-			require.Len(t, kubeMetric.GetMetric(), 1, "Should have exactly one metric value")
-
-			metric := kubeMetric.GetMetric()[0]
-			expectedValue := 0.0
+			// The metric labels expose the same data as the recommendation.
+			labels := gatherKubeMetricLabels(t, h.registry)
+			assert.Equal(t, tt.expectRawCurrent, labels["current_version"])
+			assert.Equal(t, tt.expectRawLatest, labels["latest_version"])
+			assert.Equal(t, tt.expectedNext, labels["next_version"])
+			assert.Equal(t, tt.channel, labels["channel"])
+			assert.Equal(t, string(tt.expectedState), labels["upgrade_state"])
 			if tt.expectedUpToDate {
-				expectedValue = 1.0
+				assert.Equal(t, "1", labels["__value__"])
+			} else {
+				assert.Equal(t, "0", labels["__value__"])
 			}
-
-			assert.Equal(t, expectedValue, metric.GetGauge().GetValue())
-
-			// Check labels
-			labels := metric.GetLabel()
-			assert.Len(t, labels, 3, "Should have 3 labels: current_version, latest_version, channel")
-
-			labelMap := make(map[string]string)
-			for _, label := range labels {
-				labelMap[label.GetName()] = label.GetValue()
-			}
-
-			assert.Equal(t, tt.channel, labelMap["channel"])
 		})
 	}
 }
 
-// testableClusterVersionScheduler is a wrapper that allows us to override the HTTP calls for testing
-type testableClusterVersionScheduler struct {
-	ClusterVersionScheduler
-	testServerURL string
-}
-
-func (s *testableClusterVersionScheduler) reconcile() error {
-	// Get current cluster version
-	current, err := s.client.Discovery().ServerVersion()
-	if err != nil {
-		return err
+func TestReconcile_KeepsLastRecommendationOnReadFailure(t *testing.T) {
+	versions := map[string]string{
+		"stable.txt":      "v1.29.2",
+		"stable-1.27.txt": "v1.27.10",
+		"stable-1.28.txt": "v1.28.6",
+		"stable-1.29.txt": "v1.29.2",
 	}
 
-	// Get latest version using our test server
-	latest, err := s.getLatestVersionFromTestServer(s.channel)
-	if err != nil {
-		return err
-	}
+	server := newChannelServer(t, versions, nil)
+	defer server.Close()
 
-	// Use the same logic as the main code
-	latestSemVer := semver.Parse(latest)
-	currentSemVer := semver.Parse(current.GitVersion)
+	h := newTestHarness(t, "v1.26.1", "stable", 1, server.URL)
 
-	// Create version strings without metadata for comparison (same as main code)
-	currentSemVerNoMeta := fmt.Sprintf("%d.%d.%d", currentSemVer.Major(), currentSemVer.Minor(), currentSemVer.Patch())
-	latestSemVerNoMeta := fmt.Sprintf("%d.%d.%d", latestSemVer.Major(), latestSemVer.Minor(), latestSemVer.Patch())
+	// First successful reconciliation produces a verified recommendation.
+	require.NoError(t, h.scheduler.reconcile())
+	require.NotNil(t, h.scheduler.lastRecommendation)
+	first := *h.scheduler.lastRecommendation
+	require.Equal(t, UpgradePathVerified, first.PathStatus)
+	require.Equal(t, "v1.27.10", first.NextVersion)
 
-	// Parse the versions without metadata for comparison
-	currentComparable := semver.Parse(currentSemVerNoMeta)
-	latestComparable := semver.Parse(latestSemVerNoMeta)
+	// The first reconciliation also exposed its series through the metric.
+	firstLabels := gatherKubeMetricLabels(t, h.registry)
+	require.Equal(t, "v1.27.10", firstLabels["next_version"])
 
-	s.metrics.RegisterKubeVersion(!currentComparable.LessThan(latestComparable),
-		currentSemVerNoMeta, latestSemVerNoMeta,
-		s.channel,
-	)
+	// Break the channel endpoint with a transient server error.
+	server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	})
 
-	return nil
-}
+	err := h.scheduler.reconcile()
+	require.Error(t, err)
 
-func (s *testableClusterVersionScheduler) getLatestVersionFromTestServer(channel string) (string, error) {
-	if !strings.HasSuffix(channel, ".txt") {
-		channel += ".txt"
-	}
+	// The previous recommendation must survive the failed read untouched.
+	require.NotNil(t, h.scheduler.lastRecommendation)
+	assert.Equal(t, first, *h.scheduler.lastRecommendation)
 
-	resp, err := http.Get(s.testServerURL + "/" + channel)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return "", assert.AnError
-	}
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
-	}
-
-	version := strings.TrimSpace(string(body))
-	if version == "" {
-		return "", assert.AnError
-	}
-
-	return version, nil
-}
-
-func (s *testableClusterVersionScheduler) Start(ctx context.Context) error {
-	s.log.Info("Starting Kubernetes version checker")
-	s.runScheduler(ctx)
-	return nil
-}
-
-func (s *testableClusterVersionScheduler) runScheduler(ctx context.Context) {
-	ticker := time.NewTicker(s.interval)
-	defer ticker.Stop()
-
-	// Run once immediately, then on interval
-	_ = s.reconcile()
-
-	for {
-		select {
-		case <-ctx.Done():
-			s.log.Info("Kubernetes version checker stopped")
-			return
-		case <-ticker.C:
-			if err := s.reconcile(); err != nil {
-				s.log.WithError(err).Error("Failed to reconcile cluster version")
-			}
-		}
-	}
+	// And the previously registered metric series must still be serving the
+	// last valid advice rather than being cleared or overwritten.
+	preservedLabels := gatherKubeMetricLabels(t, h.registry)
+	assert.Equal(t, firstLabels, preservedLabels)
 }
 
 func TestClusterVersionScheduler_Start(t *testing.T) {
 	t.Run("context cancellation stops scheduler", func(t *testing.T) {
-		// Create logger
-		logger := logrus.NewEntry(logrus.New())
-		logger.Logger.SetOutput(io.Discard)
-
-		// Create metrics registry
-		registry := prometheus.NewRegistry()
-		kubeClient := fake.NewFakeClient()
-		metricsInstance := metrics.New(logger, registry, kubeClient)
-
-		// Create fake Kubernetes client that won't fail
-		fakeClient := fakeclientset.NewSimpleClientset()
-		fakeDiscovery := fakeClient.Discovery().(*fakediscovery.FakeDiscovery)
-		fakeDiscovery.FakedServerVersion = &version.Info{
-			GitVersion: "v1.28.2",
-		}
-
-		// Create a simple test server for the channel
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusOK)
-			w.Write([]byte("v1.28.2"))
-		}))
+		server := newChannelServer(t, map[string]string{"stable.txt": "v1.28.2"}, nil)
 		defer server.Close()
 
-		// Create a testable reconciler
-		reconciler := &testableClusterVersionScheduler{
-			ClusterVersionScheduler: ClusterVersionScheduler{
-				client:   fakeClient,
-				log:      logger,
-				metrics:  metricsInstance,
-				interval: 50 * time.Millisecond, // Short interval for testing
-				channel:  "stable",
-			},
-			testServerURL: server.URL,
-		}
+		h := newTestHarness(t, "v1.28.2", "stable", 1, server.URL)
+		h.scheduler.interval = 50 * time.Millisecond
 
-		// Start the reconciler with a short timeout
 		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 		defer cancel()
 
-		// This should run for the timeout duration and then stop gracefully
-		err := reconciler.Start(ctx)
+		err := h.scheduler.Start(ctx)
 		assert.NoError(t, err, "Start should complete without error when context is cancelled")
 	})
 
 	t.Run("nil reconciler handling", func(t *testing.T) {
-		logger := logrus.NewEntry(logrus.New())
-		logger.Logger.SetOutput(io.Discard)
-
+		logger := newTestLoggerEntry()
 		kubeClient := fake.NewFakeClient()
 		metricsInstance := metrics.New(logger, prometheus.NewRegistry(), kubeClient)
 
-		config := &rest.Config{
-			Host: "https://localhost:8080",
-		}
+		config := &rest.Config{Host: "https://localhost:8080"}
 
-		// Create reconciler with empty channel (should return nil)
 		reconciler := NewKubeReconciler(
-			logger,
-			config,
-			metricsInstance,
-			5*time.Minute,
-			"", // Empty channel
+			logger, config, metricsInstance, 5*time.Minute, "", 1,
 		)
-
-		// Verify it's nil and we don't try to start it
 		assert.Nil(t, reconciler)
 	})
 }
 
 func TestClusterVersionScheduler_runScheduler(t *testing.T) {
-	// Create logger
-	logger := logrus.NewEntry(logrus.New())
-	logger.Logger.SetOutput(io.Discard)
-
-	// Create metrics registry
-	registry := prometheus.NewRegistry()
-	kubeClient := fake.NewFakeClient()
-	metricsInstance := metrics.New(logger, registry, kubeClient)
-
-	// Create fake Kubernetes client
-	fakeClient := fakeclientset.NewSimpleClientset()
-	fakeDiscovery := fakeClient.Discovery().(*fakediscovery.FakeDiscovery)
-	fakeDiscovery.FakedServerVersion = &version.Info{
-		GitVersion: "v1.28.2",
-	}
-
-	// Create test server
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte("v1.28.2"))
-	}))
+	server := newChannelServer(t, map[string]string{"stable.txt": "v1.28.2"}, nil)
 	defer server.Close()
 
-	// Create testable reconciler
-	reconciler := &testableClusterVersionScheduler{
-		ClusterVersionScheduler: ClusterVersionScheduler{
-			client:   fakeClient,
-			log:      logger,
-			metrics:  metricsInstance,
-			interval: 30 * time.Millisecond,
-			channel:  "stable",
-		},
-		testServerURL: server.URL,
-	}
+	h := newTestHarness(t, "v1.28.2", "stable", 1, server.URL)
+	h.scheduler.interval = 30 * time.Millisecond
 
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 
-	// This should complete without panicking and run at least one
-	// reconciliation loop
 	assert.NotPanics(t, func() {
-		reconciler.runScheduler(ctx)
+		h.scheduler.runScheduler(ctx)
 	}, "runScheduler should not panic")
 }
 
@@ -740,14 +644,61 @@ func TestChannelValidation(t *testing.T) {
 		{"latest-1.28", "latest-1.28", true},
 		{"latest-1.27", "latest-1.27", true},
 		{"latest-1.26", "latest-1.26", true},
+		{"stable-1.28", "stable-1.28", true},
 		{"completely invalid", "invalid-channel", false},
 		{"empty channel", "", false},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			isValid := isValidKubernetesChannel(tt.channel)
-			assert.Equal(t, tt.isValid, isValid)
+			assert.Equal(t, tt.isValid, isValidKubernetesChannel(tt.channel))
+		})
+	}
+}
+
+func TestChannelFamily(t *testing.T) {
+	tests := []struct {
+		channel string
+		family  string
+		minor   int64
+		pinned  bool
+	}{
+		{channel: "stable", family: "stable", pinned: false},
+		{channel: "latest", family: "latest", pinned: false},
+		{channel: "latest-1.28", family: "latest", minor: 28, pinned: true},
+		{channel: "stable-1.27", family: "stable", minor: 27, pinned: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.channel, func(t *testing.T) {
+			family, minor, pinned := channelFamily(tt.channel)
+			assert.Equal(t, tt.family, family)
+			assert.Equal(t, tt.minor, minor)
+			assert.Equal(t, tt.pinned, pinned)
+			if pinned {
+				assert.Equal(t, tt.channel, minorChannelFile(family, minor))
+			}
+		})
+	}
+}
+
+func TestCoreLessThanIgnoresMetadata(t *testing.T) {
+	tests := []struct {
+		name string
+		a    string
+		b    string
+		less bool
+	}{
+		{"metadata ignored on current", "v1.28.2-gke.1034000", "v1.29.0", true},
+		{"equal cores not less despite metadata", "v1.28.2-eks-abc", "v1.28.2", false},
+		{"prerelease target compared by core only", "v1.28.2", "v1.29.0-alpha.1", true},
+		{"patch ordering", "v1.28.1", "v1.28.6", true},
+		{"ahead version", "v1.30.0", "v1.29.2", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.less, coreLessThan(semver.Parse(tt.a), semver.Parse(tt.b)))
 		})
 	}
 }

@@ -22,10 +22,29 @@ By default, version-checker exposes the following Prometheus metrics on `0.0.0.0
 
 ## Kubernetes Version Metrics
 
-- `version_checker_is_latest_kube_version`: Indicates whether the cluster is running the latest version from the configured Kubernetes release channel.
-  - Labels: `current_version`, `latest_version`, `channel`
-  - Value `1`: Cluster is up-to-date
-  - Value `0`: Update available
+- `version_checker_is_latest_kube_version`: Compares the cluster version against the latest version from the configured Kubernetes release channel and reports the next executable upgrade step.
+  - Labels:
+    - `current_version`: The cluster's reported version, preserved with any pre-release tag or platform metadata (for example `v1.28.2-gke.1034000`).
+    - `latest_version`: The latest version published on the configured release channel — the eventual upgrade target, even when it spans several minor versions.
+    - `next_version`: The next executable upgrade version, constrained by the `--kube-max-skew` support policy. Empty when no upgrade is needed or the upgrade path cannot be verified.
+    - `channel`: The configured release channel.
+    - `upgrade_state`: Verification status of the upgrade path:
+      - `not_needed`: the cluster is at or ahead of the channel latest (`next_version` is empty).
+      - `verified`: every intermediate release required to reach `next_version` exists on the channel.
+      - `unverifiable`: a newer version exists, but an intermediate release required by the support policy could not be confirmed on the channel, so no executable step is advised (`next_version` is empty).
+  - Value `1`: Cluster is up-to-date (the gauge still carries the channel labels)
+  - Value `0`: Update available or the upgrade path is unverifiable
+
+  ```
+  version_checker_is_latest_kube_version{
+    current_version="v1.26.15-gke.4901000",
+    latest_version="v1.29.2",
+    next_version="v1.27.10",
+    channel="stable",
+    upgrade_state="verified"} 0
+  ```
+
+  If a reconciliation cannot read the cluster or channel data (for example a transient network or 5xx error), the previous series is left untouched so the last valid upgrade advice keeps being reported. A missing channel file (404) is not treated as a read failure: it makes the path `unverifiable` instead.
 
 ---
 
